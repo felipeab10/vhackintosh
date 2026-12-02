@@ -1473,7 +1473,10 @@ def create_app(
     ) -> VmOpenCoreQuirksState:
         if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", vm_id):
             raise HTTPException(status_code=422, detail={"code": "invalid_vm_id", "message": "Identificador da VM inválido."})
-        expected = _require_if_match(request)
+        # Reading the state has no side effect, so it is not conditional on the
+        # catalog ETag: the panel polls it without If-Match. If a client does
+        # send one, it is still validated and forwarded as an advisory hint.
+        expected = _optional_if_match(request)
         method = getattr(svc, "get_vm_opencore_quirks_state", None)
         if method is None:
             raise _dependency_unavailable("O agente ainda não oferece estado de quirks OpenCore.")
@@ -2248,6 +2251,13 @@ def _dependency_unavailable(message: str = "O agente de VMs não está conectado
 
 def _format_etag(revision: str) -> str:
     return f'"{revision}"'
+
+
+def _optional_if_match(request: Request) -> str:
+    """Return a validated If-Match revision, or "" when the client sent none."""
+    if not request.headers.get("if-match", "").strip():
+        return ""
+    return _require_if_match(request)
 
 
 def _require_if_match(request: Request) -> str:

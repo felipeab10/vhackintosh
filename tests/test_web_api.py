@@ -158,6 +158,21 @@ class FakeAgent:
         patched = VmConfig.model_validate({**item.config.model_dump(mode="json"), **fields})
         return VmConfigEnvelope.model_validate({"revision": "e" * 64, "config": patched})
 
+    def submit_vm_opencore_quirks(self, vm_id: str, request: dict, expected_revision: str) -> JobAccepted:
+        self.last_quirks_submit = (vm_id, request, expected_revision)
+        return JobAccepted(job_id="quirks-job", events_url="/api/v1/jobs/quirks-job")
+
+    def get_vm_opencore_quirks_state(self, vm_id: str, expected_revision: str):
+        from web.api.contracts import VmOpenCoreQuirksState
+
+        self.last_quirks_state = (vm_id, expected_revision)
+        return VmOpenCoreQuirksState(
+            desired={"kernel": {"AppleXcpmCfgLock": True}},
+            effective={"kernel": {"AppleXcpmCfgLock": False}},
+            pending=True,
+            capability={"available": True, "limitation": None},
+        )
+
     def update_vm_opencore_picker(self, vm_id: str, request: VmOpenCorePickerRequest, expected_revision: str) -> JobAccepted:
         self.last_picker_update = (vm_id, request, expected_revision)
         return JobAccepted(job_id="picker-job", events_url="/api/v1/jobs/picker-job")
@@ -931,6 +946,50 @@ class WebApiTests(unittest.TestCase):
         audit = next(event for event in self.client.app.state.audit_store.recent(10)
                      if event["action"] == "vm.picker.update")
         self.assertEqual((audit["target"], audit["outcome"]), ("vm-1", 202))
+
+    def test_opencore_quirks_state_reads_without_if_match_but_apply_still_needs_it(self) -> None:
+        state_path = "/api/v1/vms/vm-1/opencore/quirks/state"
+        apply_path = "/api/v1/vms/vm-1/opencore/quirks"
+        apply_payload = {
+            "quirks": {"kernel": {"AppleXcpmCfgLock": True}},
+            "confirmation": "vm-1",
+            "idempotency_key": "00000000-0000-4000-8000-00000000000a",
+        }
+        self.bootstrap()
+
+        # The panel polls the state without If-Match: it must answer 200.
+        unguarded = self.client.get(state_path)
+        self.assertEqual(unguarded.status_code, 200, unguarded.text)
+        body = unguarded.json()
+        self.assertEqual(body["desired"], {"kernel": {"AppleXcpmCfgLock": True}})
+        self.assertEqual(body["effective"], {"kernel": {"AppleXcpmCfgLock": False}})
+        self.assertTrue(body["pending"])
+        vm_id, revision = self.client.app.state.agent.last_quirks_state
+        self.assertEqual(vm_id, "vm-1")
+        self.assertEqual(revision, "")
+
+        # A supplied If-Match is still validated and forwarded.
+        current = self.client.get("/api/v1/vms/vm-1/config")
+        guarded = self.client.get(state_path, headers={"If-Match": current.headers["etag"]})
+        self.assertEqual(guarded.status_code, 200, guarded.text)
+        self.assertEqual(self.client.app.state.agent.last_quirks_state[1], current.headers["etag"])
+        self.assertEqual(
+            self.client.get(state_path, headers={"If-Match": '"' + "b" * 64 + '"'}).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.get(state_path, headers={"If-Match": "not-an-etag"}).status_code,
+            400,
+        )
+
+        # The mutation keeps requiring a strong If-Match.
+        headers = {**origin(), "X-CSRF-Token": self.client.cookies.get("vh_csrf")}
+        self.assertEqual(self.client.post(apply_path, headers=headers, json=apply_payload).status_code, 428)
+        accepted = self.client.post(
+            apply_path, headers={**headers, "If-Match": current.headers["etag"]}, json=apply_payload,
+        )
+        self.assertEqual(accepted.status_code, 202, accepted.text)
+        self.assertEqual(accepted.json()["job_id"], "quirks-job")
 
     def test_smbios_diagnostics_requires_session_csrf_and_catalog_revision(self) -> None:
         path = "/api/v1/vms/vm-1/smbios/diagnostics"
