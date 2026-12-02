@@ -345,6 +345,7 @@ export interface VmConfig {
   extra_config: Record<string, unknown>;
   power_sync_mode: 'vm-only' | 'kiosk';
   install_phase: 'pending' | 'installing' | 'installed';
+  opencore_quirks?: OpenCoreQuirksMap | null;
   revision: string;
 }
 
@@ -413,6 +414,31 @@ export interface JobAccepted {
   job_id: string;
   state: JobState;
   events_url: string;
+}
+
+
+
+export interface OpenCoreQuirksSection {
+  [key: string]: QuirkValue;
+}
+
+export type QuirkValue = boolean | number;
+
+export interface OpenCoreQuirksMap {
+  acpi?: OpenCoreQuirksSection;
+  booter?: OpenCoreQuirksSection;
+  kernel?: OpenCoreQuirksSection;
+}
+
+export interface VmOpenCoreQuirksState {
+  capability?: {
+    available: boolean;
+    limitation?: string;
+  };
+  desired?: OpenCoreQuirksMap;
+  effective?: OpenCoreQuirksMap;
+  pending?: boolean;
+  error?: string | null;
 }
 
 export interface VmProvisionRequest {

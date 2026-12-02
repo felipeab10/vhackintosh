@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import dataclasses
 import os
 import platform
 import socket
@@ -260,6 +261,7 @@ class WebAgentService:
             self.media_job_runner.register("media.import", self._run_media_import_job)
             self.media_job_runner.register("media.convert", self._run_media_convert_job)
             self.media_job_runner.register("media.apple.download", self._run_apple_recovery_download_job)
+            self.job_runner.register("vm.opencore.quirks", self._run_vm_opencore_quirks_job)
 
     def handlers(self) -> dict[str, Callable[[dict[str, Any]], Any]]:
         """Return the narrow local method allowlist; no generic execution exists."""
@@ -294,6 +296,8 @@ class WebAgentService:
             "vms.config.update": self.update_vm_config,
             "vms.config.patch": self.patch_vm_config,
             "vms.opencore.picker": self.submit_vm_opencore_picker,
+            "vms.opencore.quirks.apply": self.submit_vm_opencore_quirks,
+            "vms.opencore.quirks.state": self.get_vm_opencore_quirks_state,
             "vms.smbios.diagnose": self.submit_vm_smbios_diagnostic,
             "vms.smbios.apply": self.submit_vm_smbios_apply,
             "vms.smbios.generate": self.generate_vm_smbios,
@@ -4946,6 +4950,247 @@ class WebAgentService:
         except Exception:
             return None
 
+
+
+    def submit_vm_opencore_quirks(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Queue one explicit, versioned OpenCore quirks regeneration for a stopped VM."""
+        if self.job_runner is None:
+            raise RpcRemoteError("capability_unavailable", "O serviço de tarefas não está configurado.")
+        vm_id = payload.get("vm_id")
+        if not isinstance(vm_id, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", vm_id):
+            raise RpcRemoteError("invalid_vm_id", "Identificador da VM inválido.")
+        confirmation = payload.get("confirmation")
+        if confirmation != vm_id:
+            raise RpcRemoteError("confirmation_required", "Confirme informando o identificador exato da VM.")
+        idempotency_key = payload.get("idempotency_key")
+        if not isinstance(idempotency_key, str) or not re.fullmatch(r"[0-9a-f-]{36}", idempotency_key):
+            raise RpcRemoteError("invalid_idempotency_key", "Chave da operação inválida.")
+        quirks = payload.get("quirks")
+        if not isinstance(quirks, dict) or not quirks:
+            raise RpcRemoteError("quirks_validation_failed", "Informe ao menos um quirk OpenCore para aplicar.")
+        try:
+            from core.opencore_quirks import QuirkValidationError, validate_patch
+            validate_patch(quirks)
+        except QuirkValidationError as exc:
+            raise RpcRemoteError("quirks_validation_failed", str(exc)) from exc
+        self._refresh_catalog()
+        if self.store.get_vm(vm_id) is None:
+            raise RpcRemoteError("vm_not_found", "VM não encontrada.")
+        if vm_id in self._get_running_vms():
+            raise RpcRemoteError("vm_not_stopped", "Pare a VM antes de aplicar quirks OpenCore.")
+        expected = self._expected_revision(payload).strip('"')
+        if self.store.revision != expected:
+            raise RpcRemoteError("catalog_conflict", "O catálogo mudou; recarregue antes de aplicar os quirks.")
+        job_payload = {"vm_id": vm_id, "quirks": dict(quirks), "expected_revision": expected}
+        try:
+            job, _created = self.job_runner.submit(
+                idempotency_key=f"vm-opencore-quirks:{vm_id}:{idempotency_key}",
+                kind="vm.opencore.quirks",
+                payload=job_payload,
+                target_vm_id=vm_id,
+                vm_revision=expected,
+            )
+        except ValueError as exc:
+            raise RpcRemoteError("invalid_request", "A chave de idempotência já foi usada com outros dados.") from exc
+        except Exception as exc:
+            from core.web_job_runner import QueueFullError
+            if isinstance(exc, QueueFullError):
+                raise RpcRemoteError("job_queue_full", "A fila de tarefas está cheia; tente novamente mais tarde.") from exc
+            raise
+        return JobAccepted(job_id=job["id"], events_url=f"/api/v1/jobs/{job['id']}").model_dump(mode="json")
+
+    def get_vm_opencore_quirks_state(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Retornar o estado atual dos OpenCore quirks de uma VM."""
+        vm_id = payload.get("vm_id", "")
+        expected_revision = payload.get("expected_revision", "").strip('"')
+        self._refresh_catalog()
+        vm = self.store.get_vm(vm_id)
+        if vm is None:
+            raise RpcRemoteError("vm_not_found", "VM não encontrada.")
+        from core.reims_ctl import vm_dir
+        from core.opencore_path import opencore_image_path
+        try:
+            image_path = opencore_image_path(vm_dir(vm))
+        except Exception as exc:
+            raise RpcRemoteError("opencore_image_not_found", str(exc)) from exc
+        if not image_path.is_file():
+            raise RpcRemoteError("opencore_image_not_found", f"Imagem OpenCore não encontrada: {image_path}")
+        from core.opencore_quirks import read_from_image
+        effective = read_from_image(image_path)
+        desired = vm.opencore_quirks or {}
+        pending = desired != effective
+        return {"desired": desired, "effective": effective, "pending": pending, "capability": {"available": True, "limitation": None}}
+
+    def _run_vm_opencore_quirks_job(self, payload: dict[str, Any], context: Any) -> dict[str, Any]:
+        """Job: aplica OpenCore quirks regenerando a EFI de uma VM parada."""
+        import logging
+        import shutil
+        import tempfile
+
+        from core.config import ConcurrentCatalogUpdate, ExclusiveVMLock
+        from core.opencore_quirks import QuirkValidationError, read_from_image, validate_patch
+        from core.opencore_path import OpencoreImageError, opencore_image_path
+        from core.reims_util import generate_opencore
+        from core.web_job_runner import JobCancelledError
+        from core.reims_ctl import vm_dir as reims_vm_dir
+
+        context.check_cancelled()
+
+        vm_id = str(payload.get("vm_id") or "")
+        quirks = payload.get("quirks") or {}
+        expected_revision = str(payload.get("expected_revision") or "")
+
+        try:
+            validate_patch(quirks)
+        except QuirkValidationError as exc:
+            raise RpcRemoteError("quirks_validation_failed", str(exc)) from exc
+        if not isinstance(quirks, dict) or not quirks:
+            raise RpcRemoteError("quirks_validation_failed", "Informe ao menos um quirk OpenCore para aplicar.")
+
+        self._refresh_catalog()
+        vm = self.store.get_vm(vm_id)
+        if vm is None:
+            raise RpcRemoteError("vm_not_found", "VM não encontrada.")
+
+        if expected_revision and self.store.revision != expected_revision:
+            raise RpcRemoteError("catalog_conflict", "O catálogo mudou desde o enfileiramento; recarregue e tente novamente.")
+
+        if vm_id in self._get_running_vms():
+            raise RpcRemoteError("vm_not_stopped", "Pare a VM antes de aplicar quirks OpenCore.")
+
+        try:
+            directory = reims_vm_dir(vm)
+        except Exception as exc:
+            raise RpcRemoteError("vm_image_path_missing", str(exc)) from exc
+        if not directory.is_dir():
+            raise RpcRemoteError("vm_image_path_missing", "Caminho da imagem da VM não encontrado.")
+        try:
+            image = opencore_image_path(directory)
+        except OpencoreImageError as exc:
+            raise RpcRemoteError("opencore_image_not_found", str(exc)) from exc
+        if not image.exists():
+            raise RpcRemoteError("opencore_image_not_found", f"Imagem OpenCore não encontrada: {image}")
+
+        resolved_directory = directory.resolve(strict=False)
+        resolved_image = image.resolve(strict=False)
+        if not resolved_image.is_relative_to(resolved_directory):
+            raise RpcRemoteError("opencore_image_not_found", "Imagem OpenCore inválida.")
+
+        lock = ExclusiveVMLock()
+        if not lock.acquire(vm.name, vm.ram_gb, vm.id, disk_path=vm.disk_path,
+                            disk_paths=[d.path for d in (vm.additional_disks or [])],
+                            usb_devices=vm.usb_auto_attach):
+            raise RpcRemoteError("vm_busy", "A VM está em uso por outra operação ou não há recursos exclusivos disponíveis.")
+
+        backup = resolved_directory / f".opencore-before-quirks-{vm_id}.qcow2"
+        temporary = None
+        try:
+            context.check_cancelled()
+            self._refresh_catalog()
+            if vm_id in self._get_running_vms():
+                raise RpcRemoteError("vm_not_stopped", "Pare a VM antes de aplicar quirks OpenCore.")
+            if expected_revision and self.store.revision != expected_revision:
+                raise RpcRemoteError("catalog_conflict", "O catálogo mudou durante a operação; recarregue e tente novamente.")
+
+            fd, temporary_name = tempfile.mkstemp(prefix=f".{backup.name}.", dir=str(resolved_directory))
+            os.close(fd)
+            temporary = Path(temporary_name)
+            shutil.copy2(resolved_image, temporary)
+            os.replace(temporary, backup)
+            temporary = None
+
+            smbios, show_picker, boot_args = self._opencore_regeneration_inputs(resolved_image)
+
+            generate_opencore(
+                resolved_image,
+                smbios,
+                no_ovmf=True,
+                boot_args=boot_args,
+                verbose_boot=bool(getattr(vm, "verbose_boot", False)),
+                text_picker=show_picker,
+                show_picker=show_picker,
+                graphics_profile=str(getattr(vm, "graphics_profile", "apple-gfx-pci")),
+                quirks=quirks,
+            )
+
+            effective_after = read_from_image(resolved_image)
+            mismatches: list[str] = []
+            for section, section_patch in quirks.items():
+                if not isinstance(section_patch, dict):
+                    continue
+                after_section = effective_after.get(section) if isinstance(effective_after, dict) else None
+                if not isinstance(after_section, dict):
+                    mismatches.append(section)
+                    continue
+                for key, expected_value in section_patch.items():
+                    if after_section.get(key) != expected_value:
+                        mismatches.append(f"{section}.{key}")
+            if mismatches:
+                self._restore_opencore_image(resolved_image, backup, context)
+                raise RpcRemoteError("quirks_apply_failed", "A EFI regenerada não reflete todos os quirks solicitados; a imagem anterior foi restaurada.")
+
+            merged = dict(vm.opencore_quirks or {})
+            for section, section_patch in quirks.items():
+                if isinstance(section_patch, dict):
+                    base_section = merged.get(section)
+                    merged[section] = {**(base_section if isinstance(base_section, dict) else {}), **section_patch}
+                else:
+                    merged[section] = section_patch
+
+            updated_vm = dataclasses.replace(vm, opencore_quirks=merged)
+            for _ in range(3):
+                try:
+                    self.store.update_vm(updated_vm, expected_revision=expected_revision or self.store.revision)
+                    break
+                except ConcurrentCatalogUpdate:
+                    self._refresh_catalog()
+                    fresh = self.store.get_vm(vm_id)
+                    if fresh is None:
+                        self._restore_opencore_image(resolved_image, backup, context)
+                        raise RpcRemoteError("vm_not_found", "VM não encontrada após aplicar quirks; a EFI anterior foi restaurada.")
+                    fresh_merged = dict(fresh.opencore_quirks or {})
+                    for section, section_patch in quirks.items():
+                        if isinstance(section_patch, dict):
+                            base_section = fresh_merged.get(section)
+                            fresh_merged[section] = {**(base_section if isinstance(base_section, dict) else {}), **section_patch}
+                        else:
+                            fresh_merged[section] = section_patch
+                    updated_vm = dataclasses.replace(fresh, opencore_quirks=fresh_merged)
+                    expected_revision = self.store.revision
+            else:
+                self._restore_opencore_image(resolved_image, backup, context)
+                raise RpcRemoteError("catalog_conflict", "O catálogo mudou durante a aplicação; a EFI anterior foi restaurada. Recarregue e tente novamente.")
+
+            return {"vm_id": vm_id, "applied": quirks, "effective": effective_after}
+
+        except JobCancelledError:
+            if backup.exists():
+                try:
+                    self._restore_opencore_image(resolved_image, backup, context)
+                except Exception:
+                    logging.getLogger("web-agent").warning("Failed to restore OpenCore image after cancellation for %s", vm_id, exc_info=True)
+            raise
+        except RpcRemoteError:
+            raise
+        except Exception as exc:
+            if backup.exists():
+                try:
+                    self._restore_opencore_image(resolved_image, backup, context)
+                except Exception:
+                    logging.getLogger("web-agent").warning("Failed to restore OpenCore image after quirks failure for %s", vm_id, exc_info=True)
+            raise RpcRemoteError("opencore_quirks_apply_failed", f"Falha ao aplicar quirks OpenCore: {exc}") from exc
+        finally:
+            if temporary is not None and temporary.exists():
+                try:
+                    temporary.unlink()
+                except OSError:
+                    pass
+            if backup.exists():
+                try:
+                    backup.unlink()
+                except OSError:
+                    logging.getLogger("web-agent").warning("Could not remove OpenCore quirks backup %s", backup, exc_info=True)
+            lock.release()
 
 def _allowed_agent_client_uids(web_uid: int) -> set[int]:
     """Authorize the web worker and the privileged local appliance CLI."""

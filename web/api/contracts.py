@@ -357,6 +357,7 @@ class VmConfig(Contract):
     display_hidpi: bool = False
     display_refresh_hz: int | None = Field(default=None, ge=1, le=1000)
     opencore_show_picker: bool
+    opencore_quirks: dict[str, Any] = Field(default_factory=dict)
     created_at: str
     last_booted_at: datetime | None = None
     install_phase: InstallPhase
@@ -1162,6 +1163,41 @@ class VmSmbiosApplyRequest(Contract):
     smbios: SmbiosConfig
     confirmation: str = Field(min_length=1, max_length=63)
     idempotency_key: str = Field(pattern=r"^[0-9a-f-]{36}$")
+
+
+class VmOpenCoreQuirksRequest(Contract):
+    """Explicit, target-bound request to set/change OpenCore quirks for a stopped VM."""
+
+    model_config = ConfigDict(
+        extra="forbid", frozen=True,
+        json_schema_extra={"examples": [{
+            "quirks": {"acpi": {}, "booter": {"AvoidRuntimeDefrag": True}, "kernel": {}},
+            "confirmation": "macos-tahoe",
+            "idempotency_key": "00000000-0000-4000-8000-00000000000a",
+        }]},
+    )
+    quirks: dict[str, Any]
+    confirmation: str = Field(min_length=1, max_length=63)
+    idempotency_key: str = Field(pattern=r"^[0-9a-f-]{36}$")
+
+
+class VmOpenCoreQuirksState(Contract):
+    """Current OpenCore quirks state of a VM."""
+
+    model_config = ConfigDict(
+        extra="forbid", frozen=True,
+        json_schema_extra={"examples": [{
+            "desired": {"acpi": {}, "booter": {"AvoidRuntimeDefrag": True}, "kernel": {}},
+            "effective": {"booter": {"AvoidRuntimeDefrag": True}},
+            "pending": False,
+            "capability": {"available": True, "limitation": None},
+        }]},
+    )
+    desired: dict[str, Any]
+    effective: dict[str, Any]
+    pending: bool
+    capability: dict[str, Any]
+
 
 class VmSmbiosGenerateRequest(Contract):
     """Preview generation of an identity for a user-chosen Mac model."""

@@ -583,6 +583,8 @@ class WebAgentServiceTests(unittest.TestCase):
                 "vms.backup.restore",
                 "vms.clone",
                 "vms.opencore.picker",
+                "vms.opencore.quirks.apply",
+                "vms.opencore.quirks.state",
                 "vms.smbios.generate",
                 "vms.smbios.apply",
                 "vms.smbios.diagnose",
