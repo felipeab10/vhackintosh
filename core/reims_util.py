@@ -192,6 +192,7 @@ def generate_opencore(
     text_picker: bool = False,
     show_picker: bool = False,
     graphics_profile: str | None = None,
+    quirks: dict | None = None,
     job_context=None,
 ) -> bool:
     """Gera uma imagem OpenCore personalizada utilizando `reims-util opencore`.
@@ -424,6 +425,15 @@ def generate_opencore(
             with log_file.open("a", encoding="utf-8") as lf:
                 lf.write(f"Erro: qemu-img check falhou: {check_stderr.strip()}\n")
             return False
+        if quirks:
+            try:
+                from core.opencore_quirks import apply_to_image as apply_opencore_quirks_to_image
+
+                apply_opencore_quirks_to_image(dest, quirks)
+            except Exception as exc:
+                with log_file.open("a", encoding="utf-8") as lf:
+                    lf.write(f"Erro: falha ao aplicar OpenCore quirks: {exc}\n")
+                return False
         os.replace(dest, final_dest)
         return True
     except (OSError, subprocess.SubprocessError) as exc:

@@ -59,6 +59,8 @@ from .contracts import (
     VmActionRequest,
     VmInstallConfirmRequest,
     VmOpenCorePickerRequest,
+    VmOpenCoreQuirksRequest,
+    VmOpenCoreQuirksState,
     VmSmbiosApplyRequest,
     VmSmbiosDiagnosticRequest,
     VmSmbiosGenerateRequest,
@@ -1438,6 +1440,46 @@ def create_app(
         request.state.operation_id = result.job_id
         return result
 
+    @app.post("/api/v1/vms/{vm_id}/opencore/quirks", response_model=JobAccepted, status_code=202)
+    async def submit_vm_opencore_quirks(
+        vm_id: str,
+        payload: VmOpenCoreQuirksRequest,
+        request: Request,
+        _: dict[str, Any] = Depends(require_csrf),
+        svc: AgentClient = Depends(get_agent),
+    ) -> JobAccepted:
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", vm_id):
+            raise HTTPException(status_code=422, detail={"code": "invalid_vm_id", "message": "Identificador da VM inválido."})
+        if payload.confirmation != vm_id:
+            raise HTTPException(
+                status_code=422,
+                detail={"code": "confirmation_required", "message": "Confirme informando o identificador exato da VM."},
+            )
+        expected = _require_if_match(request)
+        method = getattr(svc, "submit_vm_opencore_quirks", None)
+        if method is None:
+            raise _dependency_unavailable("O agente ainda não suporta submissão de quirks OpenCore.")
+        result = JobAccepted.model_validate(await _call(method, vm_id, payload.model_dump(), expected))
+        request.state.audit_action = "vm.opencore.quirks"
+        request.state.audit_target = vm_id
+        request.state.operation_id = result.job_id
+        return result
+
+    @app.get("/api/v1/vms/{vm_id}/opencore/quirks/state", response_model=VmOpenCoreQuirksState)
+    async def get_vm_opencore_quirks_state(
+        vm_id: str,
+        request: Request,
+        svc: AgentClient = Depends(get_agent),
+    ) -> VmOpenCoreQuirksState:
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", vm_id):
+            raise HTTPException(status_code=422, detail={"code": "invalid_vm_id", "message": "Identificador da VM inválido."})
+        expected = _require_if_match(request)
+        method = getattr(svc, "get_vm_opencore_quirks_state", None)
+        if method is None:
+            raise _dependency_unavailable("O agente ainda não oferece estado de quirks OpenCore.")
+        result = await _call(method, vm_id, expected)
+        return VmOpenCoreQuirksState.model_validate(result)
+
     @app.post("/api/v1/vms/{vm_id}/smbios/diagnostics", response_model=JobAccepted, status_code=202)
     async def diagnose_vm_smbios(
         vm_id: str,
@@ -2106,6 +2148,13 @@ async def _call(method: Any, *args: Any) -> Any:
             "job_not_retryable": (409, "A tarefa não pode ser repetida neste estado."),
             "opencore_regeneration_required": (409, "A alteração exige regenerar os arquivos do OpenCore."),
             "opencore_picker_unchanged": (409, "A VM já está configurada com essa opção de picker."),
+            "vm_not_stopped": (409, "A VM deve estar parada para aplicar esta alteração."),
+            "vm_state_unknown": (409, "Não foi possível determinar o estado da VM com segurança."),
+            "quirks_validation_failed": (422, "Os quirks OpenCore informados são inválidos."),
+            "quirks_module_unavailable": (503, "O módulo de quirks OpenCore não está disponível."),
+            "quirks_apply_failed": (500, "Falha ao aplicar quirks OpenCore."),
+            "opencore_image_not_found": (404, "Imagem OpenCore da VM não encontrada."),
+            "backup_failed": (500, "Não foi possível criar backup da EFI."),
             "opencore_update_unavailable": (503, "A regeneração do OpenCore não está disponível nesta versão do Reims."),
             "network_configuration_unavailable": (422, "A configuração de rede solicitada ainda não é suportada pelo Reims."),
             "qemu_arguments_unavailable": (422, "Argumentos QEMU personalizados ainda não são suportados pelo Reims."),

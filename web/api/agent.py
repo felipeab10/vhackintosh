@@ -41,6 +41,8 @@ from .contracts import (
     VmSmbiosDiagnosticRequest,
     VmSmbiosApplyRequest,
     VmSmbiosGenerateResponse,
+    VmOpenCoreQuirksRequest,
+    VmOpenCoreQuirksState,
 )
 
 
@@ -113,6 +115,23 @@ class RpcAgentClient:
         return JobAccepted.model_validate(self.rpc.call("vms.opencore.picker", {
             "vm_id": vm_id,
             **request.model_dump(mode="json"),
+            "expected_revision": expected_revision,
+        }))
+
+    def submit_vm_opencore_quirks(
+        self, vm_id: str, request: dict[str, Any], expected_revision: str
+    ) -> JobAccepted:
+        return JobAccepted.model_validate(self.rpc.call("vms.opencore.quirks.apply", {
+            "vm_id": vm_id,
+            **request,
+            "expected_revision": expected_revision,
+        }))
+
+    def get_vm_opencore_quirks_state(
+        self, vm_id: str, expected_revision: str
+    ) -> VmOpenCoreQuirksState:
+        return VmOpenCoreQuirksState.model_validate(self.rpc.call("vms.opencore.quirks.state", {
+            "vm_id": vm_id,
             "expected_revision": expected_revision,
         }))
 

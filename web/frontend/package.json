@@ -9,7 +9,8 @@
     "test:a11y": "node --test scripts/a11y-layout-smoke.test.mjs",
     "preview": "vite preview --host 0.0.0.0",
     "api:types": "uv run --with-requirements ../../web/requirements.lock -- python scripts/generate_api_types.py",
-    "api:types:check": "uv run --with-requirements ../../web/requirements.lock -- python scripts/generate_api_types.py --check"
+    "api:types:check": "uv run --with-requirements ../../web/requirements.lock -- python scripts/generate_api_types.py --check",
+    "test:quirks": "node --test scripts/opencore-quirks-smoke.test.mjs"
   },
   "dependencies": {
     "@codemirror/lang-json": "^6.0.2",

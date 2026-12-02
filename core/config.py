@@ -147,6 +147,7 @@ class VMConfig:
     display_hidpi: bool = False
     display_refresh_hz: Optional[int] = None
     opencore_show_picker: bool = False
+    opencore_quirks: dict[str, Any] = field(default_factory=dict)
     created_at: str = ""
     last_booted_at: Optional[str] = None
     # Ciclo de vida da instalação do macOS (ver core/install_phase.py).
