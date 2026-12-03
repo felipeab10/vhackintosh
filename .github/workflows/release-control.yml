@@ -21,6 +21,8 @@ on:
   push:
     tags:
       - "control-v*"
+    branches:
+      - "diag/**"
 
 permissions:
   contents: write
