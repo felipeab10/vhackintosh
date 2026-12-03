@@ -105,22 +105,6 @@ jobs:
           code=$(curl --silent --insecure -b /tmp/vh-cookies.txt -o /tmp/vh-blocked.json -w '%{http_code}' https://127.0.0.1:8443/api/v1/host)
           test "$code" = 403
           python3 -c 'import json; assert json.load(open("/tmp/vh-blocked.json"))["code"] == "password_change_required"'
-      - name: Diagnose maintenance marker owner
-        if: always()
-        run: |
-          sudo ls -la /run/vhackintosh || echo "sem /run/vhackintosh"
-          sudo cat /run/vhackintosh/maintenance.json || true
-          marker_pid=$(sudo python3 -c 'import json;print(json.load(open("/run/vhackintosh/maintenance.json")).get("pid") or "")' 2>/dev/null || true)
-          echo "marker_pid=${marker_pid:-none}"
-          if [ -n "${marker_pid:-}" ]; then
-            sudo tr '\0' ' ' < "/proc/${marker_pid}/cmdline" || true
-            echo
-            sudo ls -l "/proc/${marker_pid}/cwd" || true
-          fi
-          sudo ls -la /tmp/vhackintosh-vm-reservations || true
-          sudo python3 -c 'import sqlite3;db=sqlite3.connect("file:/var/lib/vhackintosh/web/jobs.sqlite?mode=ro",uri=True);print(list(db.execute("select id,kind,state from jobs order by rowid desc limit 10")))' || true
-          sudo journalctl -u vhackintosh-agent.service --no-pager -n 120 || true
-          sudo ps -eo pid,ppid,etime,args --sort=start_time | tail -40 || true
       - name: Verify self-update from the protected agent environment
         run: |
           agent_before=$(systemctl show vhackintosh-agent.service -p InvocationID --value)
