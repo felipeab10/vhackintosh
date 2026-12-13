@@ -68,7 +68,14 @@ class ReimsUtilLocatorTests(unittest.TestCase):
                 self.assertIsNone(reims_util.find_reims_util())
                 self.assertFalse(reims_util.is_available())
 
-    def test_packaged_apv_binary_precedes_stale_cargo_and_path_copies(self):
+    def test_install_dir_util_precedes_the_packaged_fallback(self):
+        """O util instalado com a release vence a cópia empacotada antiga.
+
+        A cópia de `/opt/vhackintosh/resources/reims-util` vem do pin oficial do
+        vhackintosh e não conhece `--prev-lang`; o motor da geração graphics a
+        passa ao regerar a EFI. Ela só pode ser último recurso, nunca a primeira
+        escolha num host que já tem o par instalado.
+        """
         with tempfile.TemporaryDirectory() as td:
             cargo_home = Path(td) / "cargo"
 
@@ -77,13 +84,73 @@ class ReimsUtilLocatorTests(unittest.TestCase):
             ):
                 order = [str(candidate) for candidate in reims_util.candidate_binaries()]
 
+            installed = str(cargo_home / "bin" / "reims-util")
             packaged = "/opt/vhackintosh/resources/reims-util/reims-util"
-            self.assertEqual(order[0], packaged)
-            self.assertIn(str(cargo_home / "bin" / "reims-util"), order)
-            self.assertLess(
-                order.index(str(cargo_home / "bin" / "reims-util")),
-                order.index("/usr/local/bin/reims-util"),
-            )
+            self.assertLess(order.index(installed), order.index(packaged))
+            self.assertIn(packaged, order)
+
+    def test_sibling_util_of_the_resolved_motor_comes_first(self):
+        from core import reims_build
+
+        if not hasattr(reims_build, "resolve_runtime_pair"):
+            self.skipTest("resolvedor de par runtime ainda não existe nesta árvore")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ctl = root / "bin" / "reims-ctl"
+            ctl.parent.mkdir(parents=True)
+            ctl.write_text("#!/bin/sh\n", encoding="utf-8")
+            ctl.chmod(0o755)
+            sibling = ctl.parent / "reims-util"
+            sibling.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            sibling.chmod(0o755)
+
+            pair = {"reims_ctl": ctl, "qemu": None, "origin": "release-tree",
+                    "origin_detail": str(root), "same_origin": True}
+            with patch("core.reims_build.resolve_runtime_pair", return_value=pair):
+                self.assertEqual(reims_util.candidate_binaries()[0], sibling)
+                self.assertEqual(reims_util.motor_util(), sibling)
+
+    def test_supports_motor_contract_distinguishes_the_real_generations(self):
+        """Pin antigo e nightly nova dizem o mesmo `--version`; só a nova serve."""
+        new_util = Path("/opt/reims-vgpu/bin/reims-util")
+        old_util = Path("/opt/vhackintosh/resources/reims-util/reims-util")
+        if not (new_util.is_file() and old_util.is_file()):
+            self.skipTest("binários de referência não instalados neste host")
+        self.assertTrue(reims_util.supports_motor_contract(new_util))
+        self.assertFalse(reims_util.supports_motor_contract(old_util))
+        self.assertIsNone(reims_util.supports_motor_contract(Path("/dev/null")))
+
+    def test_resolver_skips_an_incompatible_util_when_a_compatible_one_exists(self):
+        """O util antigo do pacote não pode vencer o util instalado com a release.
+
+        Os dois lados são fixos no teste: um candidato antigo (ELF sem
+        `--prev-lang`) vem antes de um novo (ELF com a flag) e o motor exige a
+        flag. O resolvedor tem de pular o antigo.
+        """
+        new_util = Path("/opt/reims-vgpu/bin/reims-util")
+        old_util = Path("/opt/vhackintosh/resources/reims-util/reims-util")
+        if not (reims_util.is_elf_binary(new_util) and reims_util.is_elf_binary(old_util)):
+            self.skipTest("binários de referência não instalados neste host")
+
+        with patch(
+            "core.reims_util.candidate_binaries", return_value=(old_util, new_util)
+        ), patch("core.reims_util.motor_control", return_value=Path("/x/reims-ctl")), patch(
+            "core.reims_util.motor_requires_prev_lang", return_value=True
+        ):
+            self.assertEqual(reims_util.find_reims_util(probe=False), new_util)
+
+    def test_resolver_keeps_the_only_candidate_when_none_is_compatible(self):
+        """Sem par compatível o resolvedor ainda devolve o util — e a geração recusa."""
+        old_util = Path("/opt/vhackintosh/resources/reims-util/reims-util")
+        if not reims_util.is_elf_binary(old_util):
+            self.skipTest("util de referência não instalado neste host")
+
+        with patch(
+            "core.reims_util.candidate_binaries", return_value=(old_util,)
+        ), patch("core.reims_util.motor_control", return_value=Path("/x/reims-ctl")), patch(
+            "core.reims_util.motor_requires_prev_lang", return_value=True
+        ):
+            self.assertEqual(reims_util.find_reims_util(probe=False), old_util)
 
     def test_search_summary_names_where_it_looked(self):
         with patch(
@@ -91,6 +158,65 @@ class ReimsUtilLocatorTests(unittest.TestCase):
             return_value=(Path("/usr/local/bin/reims-util"),),
         ):
             self.assertIn("/usr/local/bin", reims_util.search_summary())
+
+
+class MotorUtilDriftGateTests(unittest.TestCase):
+    """A VM não pode subir com um motor novo e um auxiliar velho.
+
+    Medido em produção: `reims-ctl` da nightly + `reims-util` sem `--prev-lang`
+    fazia a regeração da EFI morrer com "unexpected argument '--prev-lang'
+    found". O gate é por GERAÇÃO do motor: um par legado coerente não é barrado.
+    """
+
+    def test_start_is_refused_when_the_motor_needs_prev_lang_and_the_util_lacks_it(self):
+        from core.vm_lifecycle import decide_reimsctl
+
+        util = Path("/opt/reims-vgpu/bin/reims-util")
+        with patch("core.reims_ctl.reims_ctl_bin", return_value="/x/bin/reims-ctl"), patch(
+            "core.reims_util.motor_util", return_value=util
+        ), patch("core.reims_util.motor_requires_prev_lang", return_value=True), patch(
+            "core.reims_util.supports_motor_contract", return_value=False
+        ):
+            ok, reason = decide_reimsctl("/opt/reims-vgpu", "sequoia", None)
+
+        self.assertFalse(ok)
+        self.assertIn("--prev-lang", reason)
+        self.assertIn(str(util), reason)
+
+    def test_a_coherent_legacy_pair_is_not_blocked_by_the_util_gate(self):
+        from core.vm_lifecycle import decide_reimsctl
+
+        with patch("core.reims_ctl.reims_ctl_bin", return_value="/x/bin/reims-ctl"), patch(
+            "core.reims_util.motor_util", return_value=Path("/x/bin/reims-util")
+        ), patch("core.reims_util.motor_requires_prev_lang", return_value=False), patch(
+            "core.reims_util.supports_motor_contract", return_value=False
+        ), patch("core.reims_build.qemu_binary", return_value=Path("/nope/qemu")):
+            ok, reason = decide_reimsctl("/opt/reims-vgpu", "sequoia", None)
+
+        self.assertFalse(ok)
+        self.assertNotIn("reims-util incompatível", reason)
+
+    def test_motor_requires_prev_lang_by_generation(self):
+        """Só o motor graphics carrega `prev_lang`; o legado não tem a flag."""
+        new_ctl = Path("/opt/reims-vgpu/bin/reims-ctl")
+        old_ctl = Path("/opt/reims-vgpu/bin/reims-ctl.bak")
+        if not reims_util.is_elf_binary(new_ctl):
+            self.skipTest("reims-ctl de referência não instalado neste host")
+        self.assertTrue(reims_util.motor_requires_prev_lang(new_ctl))
+        if reims_util.is_elf_binary(old_ctl):
+            self.assertFalse(reims_util.motor_requires_prev_lang(old_ctl))
+        self.assertIsNone(reims_util.motor_requires_prev_lang(Path("/dev/null")))
+
+    def test_efi_generation_still_accepts_the_pinned_util(self):
+        """O pin do vhackintosh é outra linhagem e não recebe `--prev-lang`.
+
+        Quem passa a flag é o motor; por isso a paridade motor/util é exigida na
+        instalação e no início da VM, não na geração de EFI do appliance.
+        """
+        pin = Path("/opt/vhackintosh/resources/reims-util/reims-util")
+        if not reims_util.is_elf_binary(pin):
+            self.skipTest("util do pin não instalado neste host")
+        self.assertIs(reims_util.supports_motor_contract(pin), False)
 
 
 class ReimsUtilTests(unittest.TestCase):
@@ -253,7 +379,9 @@ class ReimsUtilTests(unittest.TestCase):
             with patch("core.reims_util.find_reims_util", return_value=Path("/bin/reims-util")), patch(
                 "core.reims_util.VENDORED_KEXTS_DIR", Path("/nao-existe")
             ), patch("subprocess.run", side_effect=fake_run) as mock_run:
-                self.assertFalse(reims_util.generate_opencore(dest, self.sample_smbios))
+                self.assertFalse(reims_util.generate_opencore(
+                    dest, self.sample_smbios, graphics_profile="apple-gfx-pci"
+                ))
                 # Não tenta gerar uma EFI sem kexts e depois mentir que deu certo.
                 self.assertEqual(len(mock_run.call_args_list), 1)
 

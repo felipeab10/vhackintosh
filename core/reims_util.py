@@ -96,21 +96,120 @@ def _cargo_home_bin() -> Path:
     return Path(cargo_home) / "bin" / "reims-util"
 
 
+# O motor da geração graphics passa esta flag ao util ao (re)gerar a EFI. Um
+# util que não a conhece responde "unexpected argument '--prev-lang' found" e a
+# VM não sobe — mesmo que o `reims-ctl` instalado seja o novo.
+_MOTOR_REQUIRED_FLAG = "--prev-lang"
+
+
+def is_elf_binary(binary: Path | str) -> bool:
+    """Só um ELF é um util de verdade; scripts/fixtures não podem ser sondados."""
+    try:
+        with Path(binary).open("rb") as handle:
+            return handle.read(4) == b"\x7fELF"
+    except OSError:
+        return False
+
+
+def supports_motor_contract(binary: Path | str) -> bool | None:
+    """O util aceita a interface que o motor atual exige?
+
+    `True`/`False` para um ELF executável; `None` quando o arquivo não é um
+    binário (fixture de teste, script) e a sonda não teria sentido. A checagem é
+    por capacidade, não por `--version`: as duas gerações se chamam
+    ``reims-util 0.1.0``, mas só a nova tem ``--prev-lang``.
+    """
+    path = Path(binary)
+    if not is_elf_binary(path):
+        return None
+    try:
+        result = subprocess.run(
+            [str(path), "opencore", "--help"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0 and _MOTOR_REQUIRED_FLAG in (result.stdout or "")
+
+
+def motor_requires_prev_lang(ctl_binary: Path | str) -> bool | None:
+    """O motor desta release passa `--prev-lang` ao util?
+
+    Só a geração graphics o faz; releases antigas são um par coerente sem a
+    flag. A sonda é uma varredura de bytes: o clap embute o nome da opção
+    (`prev_lang`/`prev-lang`) no binário novo, e o motor antigo não contém
+    nenhuma das duas formas — medido em `/opt/reims-vgpu/bin/reims-ctl` (3/2) e
+    em `reims-ctl.bak` (0/0). Ler bytes em vez de rodar `create --help` evita
+    pagar o start de um binário de ~69 MB em cada checagem e funciona durante a
+    instalação, quando a árvore ainda é a do tarball. `None` quando não é um ELF.
+    """
+    path = Path(ctl_binary)
+    if not is_elf_binary(path):
+        return None
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return None
+    return b"prev_lang" in data or b"prev-lang" in data
+
+
+def _resolved_pair() -> dict:
+    try:
+        from core.reims_build import resolve_runtime_pair
+
+        return resolve_runtime_pair() or {}
+    except Exception:
+        return {}
+
+
+def motor_control() -> Optional[Path]:
+    """O `reims-ctl` que vai subir a VM, se houver."""
+    ctl = _resolved_pair().get("reims_ctl")
+    return Path(ctl) if ctl else None
+
+
+def _motor_util_candidates() -> tuple[Path, ...]:
+    """O util que acompanha o motor resolto — a origem que a VM realmente usa."""
+    found: list[Path] = []
+    pair = _resolved_pair()
+    ctl = pair.get("reims_ctl")
+    if ctl:
+        parent = Path(ctl).parent
+        found.extend((parent / "reims-util", parent / "bin" / "reims-util"))
+    detail = pair.get("origin_detail")
+    if pair.get("origin") == "release-tree" and detail:
+        root = Path(detail)
+        found.extend((root / "bin" / "reims-util", root / "reims-util"))
+    return tuple(found)
+
+
+def motor_util() -> Optional[Path]:
+    """O util que o `reims-ctl` instalado vai invocar."""
+    for candidate in _motor_util_candidates():
+        if _is_executable_file(candidate):
+            return candidate
+    return None
+
+
 def candidate_binaries() -> tuple[Path, ...]:
     """Candidatos na ordem em que são testados.
 
-    O pacote do Control vem primeiro: ele carrega a revisão oficial testada com
-    APV. Em um checkout de desenvolvimento, seguimos com o binário em
-    CARGO_HOME, o diretório ao lado de reims-ctl, PATH e por último a cópia da
-    ISO; uma cópia antiga do host não pode substituir o utilitário validado.
+    O util tem de ser o companheiro do MOTOR que sobe a VM: a geração nova do
+    `reims-ctl` passa `--prev-lang` ao util, e a cópia antiga do pacote (sem essa
+    flag) derruba a EFI já na partida. O irmão do motor resolto e o prefixo em
+    que a release instalou o par vêm ANTES da cópia empacotada, que agora é só
+    último recurso para um host sem release instalada.
     """
     which_path = shutil.which("reims-util")
     raw: tuple[Optional[Path], ...] = (
-        *REIMS_UTIL_CANDIDATES[:1],
+        *_motor_util_candidates(),
         _cargo_home_bin(),
-        *REIMS_UTIL_CANDIDATES[1:2],
         Path(which_path) if which_path else None,
-        *REIMS_UTIL_EXTRA_LOCATIONS[1:],
+        *REIMS_UTIL_CANDIDATES,
+        *REIMS_UTIL_EXTRA_LOCATIONS,
     )
     ordered: list[Path] = []
     for candidate in raw:
@@ -133,21 +232,32 @@ def search_summary() -> str:
 
 
 def find_reims_util(*, probe: bool = True) -> Optional[Path]:
-    """Resolve o binário do reims-util no sistema ou ambiente de compilação."""
+    """Resolve o binário do reims-util no sistema ou ambiente de compilação.
+
+    Quando o motor instalado exige `--prev-lang`, um candidato que é um ELF real
+    e não conhece a flag é PULADO se houver outro compatível adiante: o util
+    antigo do pacote não pode vencer o util instalado com a release. Fixtures e
+    scripts (`supports_motor_contract is None`) continuam elegíveis.
+    """
     env_bin = os.environ.get("REIMS_UTIL_BIN")
     if env_bin:
         cand = Path(env_bin)
         if _is_executable_file(cand) and (not probe or _runs(cand)):
             return cand
 
+    requires_flag = motor_requires_prev_lang(motor_control() or Path()) is True
+    fallback: Optional[Path] = None
     for cand in candidate_binaries():
         if not _is_executable_file(cand):
             continue
         if probe and not _runs(cand):
             continue
+        if requires_flag and supports_motor_contract(cand) is False:
+            fallback = fallback or cand
+            continue
         return cand
 
-    return None
+    return fallback
 
 
 def is_available() -> bool:

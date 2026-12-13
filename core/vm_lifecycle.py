@@ -231,12 +231,44 @@ def decide_reimsctl(
     del create_rail_dir  # nenhum efeito colateral nesta decisão
     if not reims_dir:
         return False, "sem diretório do reims-vgpu"
-    if not reims_ctl.reims_ctl_bin():
+    ctl_path = reims_ctl.reims_ctl_bin()
+    if not ctl_path:
         return False, "reims-ctl não encontrado; instale uma release do reims-vgpu"
+    # O motor da geração graphics passa `--prev-lang` ao reims-util ao regerar a
+    # EFI. Se o util que vai ser invocado for um binário real que não conhece a
+    # flag, a VM falha com "unexpected argument '--prev-lang' found" no meio da
+    # partida. Recusar aqui dá o motivo antes de o usuário perder o boot. A
+    # exigência segue a geração do MOTOR: um par legado coerente não é barrado.
+    try:
+        from core.reims_util import (
+            motor_requires_prev_lang,
+            motor_util,
+            supports_motor_contract,
+        )
+
+        util = motor_util()
+        if (
+            util is not None
+            and motor_requires_prev_lang(ctl_path) is True
+            and supports_motor_contract(util) is False
+        ):
+            return False, (
+                f"reims-util incompatível em {util}: o motor atual exige --prev-lang; "
+                "instale o reims-util da MESMA release do reims-ctl"
+            )
+    except Exception as exc:  # sonda é diagnóstico: não pode derrubar o início por engano
+        return False, f"não foi possível validar o reims-util do motor: {exc}"
     from core.reims_build import qemu_binary
 
-    if not qemu_binary().exists():
-        return False, f"QEMU do reims-vgpu não instalado (esperado em {qemu_binary()})"
+    binary = qemu_binary()
+    if not binary.exists():
+        return False, f"QEMU do reims-vgpu não instalado (esperado em {binary})"
+    try:
+        from core.runtime_inventory import ensure_qemu_graphics_generation
+
+        ensure_qemu_graphics_generation(binary)
+    except Exception as exc:
+        return False, str(exc)
 
     custom_opencore: Optional[Path] = None
     if custom_dir is not None:
