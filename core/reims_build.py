@@ -57,7 +57,9 @@ PREBUILT_QEMU_RELS = (
     Path("vendor/qemu/build/bin/qemu-system-x86_64"),
     PREBUILT_QEMU_REL,
 )
-# A ROM do vGPU: o binário a procura por este nome, relativo ao próprio prefixo.
+# Firmware ROMs are named after the device generation. The graphics generation
+# embeds ReimsGraphics.rom in reims-ctl and does not need a ROM file installed
+# beside QEMU; legacy QEMU still consumes ReimsVgpu.rom by romfile.
 PREBUILT_ROM_NAME = "ReimsVgpu.rom"
 PREBUILT_GRAPHICS_ROM_NAME = "ReimsGraphics.rom"
 PREBUILT_MARKER_REL = Path(".release")
@@ -633,6 +635,16 @@ class BuildError(RuntimeError):
     pass
 
 
+def clear_resolved_runtime_pair_cache() -> None:
+    """Gancho de invalidação do par motor/util resolvido.
+
+    Esta árvore ainda não mantém um cache do par resolvido, então não há o que
+    invalidar. O gancho existe porque `install_prebuilt` troca o runtime e não
+    pode deixar uma resolução anterior sobreviver à troca; quando o resolvedor
+    com cache chegar, ele substitui esta definição.
+    """
+
+
 def install_prebuilt(
     reims_dir: Path,
     *,
@@ -662,6 +674,28 @@ def install_prebuilt(
             f"o par compatível {missing}."
         )
         return False
+    if util_src is not None:
+        # O motor graphics passa `--prev-lang` ao util ao regerar a EFI. Um par
+        # em que os dois se chamam "0.1.0" mas só o motor conhece a flag quebra
+        # a VM na partida; recusar aqui mantém o runtime anterior intacto. A
+        # exigência é atrelada à GERAÇÃO do motor: um par legado coerente (o
+        # motor antigo não passa a flag) continua aceito.
+        try:
+            from core.reims_util import motor_requires_prev_lang, supports_motor_contract
+
+            if (
+                ctl_src is not None
+                and motor_requires_prev_lang(ctl_src) is True
+                and supports_motor_contract(util_src) is False
+            ):
+                print(
+                    f"  instalação do runtime recusada: o reims-util da release {release} "
+                    "não aceita --prev-lang, a interface que o motor atual usa; o par "
+                    "incompatível deixaria a EFI sem regerar."
+                )
+                return False
+        except ImportError:  # pragma: no cover - módulo isolado
+            pass
     # Um pacote que instalou só METADE do par não é uma release antiga: é o
     # defeito em que o instalador aceitava a ausência do motor em silêncio e o
     # `reims-ctl` velho de ~/.cargo/bin sobrevivia. Só recusa quando o par
@@ -690,6 +724,13 @@ def install_prebuilt(
     )
     if (prebuilt_current_release() == safe and qemu.is_file()
             and os.access(qemu, os.X_OK) and ctl_ok and util_ok):
+        clear_resolved_runtime_pair_cache()
+        # Idempotente, mas a procedência pode ter vindo velha do tarball; reescrever
+        # aqui conserta o caso "runtime já instalado, SOURCE-PROVENANCE mentindo".
+        try:
+            _write_installed_provenance(reims_dir, release, ctl_dest, util_dest, qemu)
+        except OSError:
+            pass
         return True
 
     # Development installs and tests use explicit data directories and should
@@ -702,10 +743,17 @@ def install_prebuilt(
         guard = maintenance_window(reservation_vm_id=reservation_vm_id)
     try:
         with guard:
-            return _install_prebuilt_atomic(reims_dir)
+            ok = _install_prebuilt_atomic(reims_dir)
+        return ok
     except Exception as exc:
         print(f"  instalação do runtime recusada: {exc}")
         return False
+    finally:
+        # A instalação mudou o que `resolve_runtime_pair()` pode devolver (o
+        # par instalado agora existe). Invalidar aqui impede que uma chamada
+        # anterior dentro do próprio install (o aviso de motor ausente) deixe
+        # um resultado pré-instalação no cache.
+        clear_resolved_runtime_pair_cache()
 
 
 def _install_bundled_executable(source: Path, destination: Path, name: str) -> None:
@@ -719,6 +767,52 @@ def _install_bundled_executable(source: Path, destination: Path, name: str) -> N
             out.flush()
             os.fsync(out.fileno())
         temporary.chmod(0o755)
+        os.replace(temporary, destination)
+    except Exception:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _write_installed_provenance(
+    reims_dir: Path,
+    release: str,
+    ctl: Optional[Path],
+    util: Optional[Path],
+    qemu: Path,
+) -> None:
+    """Grava a procedência do que FICOU instalado em `reims_dir/SOURCE-PROVENANCE.txt`.
+
+    A versão anterior vinha do tarball e nunca era reescrita: medido em produção,
+    `/opt/reims-vgpu/SOURCE-PROVENANCE.txt` dizia `release=v2.1.2` com
+    `commit=333b80c2…` enquanto a release instalada era a nightly 2026-12-12. A
+    fonte de verdade aqui é o próprio par instalado: release, commit (sufixo do
+    marcador `.release`, ex.: `d06718d`) e sha256 dos três binários.
+    """
+    if not reims_dir.is_dir():
+        return
+    commit = release.rsplit(".", 1)[-1] if "." in release else ""
+    lines = [f"release={release}"]
+    if commit:
+        lines.append(f"commit={commit}")
+    for key, path in (("reims_ctl", ctl), ("reims_util", util), ("qemu", qemu)):
+        if path is not None and path.is_file():
+            lines.append(f"{key}_sha256={_sha256_file(path)}")
+    destination = reims_dir / PREBUILT_PROVENANCE_REL
+    fd, temporary_name = tempfile.mkstemp(prefix=".SOURCE-PROVENANCE.", dir=destination.parent)
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write("\n".join(lines) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
         os.replace(temporary, destination)
     except Exception:
         temporary.unlink(missing_ok=True)
@@ -780,6 +874,10 @@ def _install_prebuilt_atomic(reims_dir: Path) -> bool:
         and ctl_ok
         and util_ok
     ):
+        try:
+            _write_installed_provenance(reims_dir, release, ctl_dest, util_dest, dest)
+        except OSError:
+            pass
         return True
 
     src = prebuilt_qemu(reims_dir)
@@ -873,6 +971,13 @@ def _install_prebuilt_atomic(reims_dir: Path) -> bool:
         os.replace(new_link, link)
         if backup is not None:
             shutil.rmtree(backup, ignore_errors=True)
+        # Procedência do que FICOU instalado: releases antigas deixavam
+        # SOURCE-PROVENANCE.txt apontando para outra versão (ex.: v2.1.2) porque
+        # o arquivo vinha do pacote e nunca era reescrito.
+        try:
+            _write_installed_provenance(reims_dir, release, ctl_dest, util_dest, dest)
+        except OSError as exc:
+            print(f"  aviso: não consegui gravar {PREBUILT_PROVENANCE_REL}: {exc}")
     except OSError as exc:
         if backup is not None and backup.exists() and not target_dir.exists():
             os.replace(backup, target_dir)

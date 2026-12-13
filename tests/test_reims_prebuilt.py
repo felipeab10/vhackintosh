@@ -940,6 +940,26 @@ class PrebuiltMotorInstallTests(unittest.TestCase):
         self.assertTrue(os.access(installed, os.X_OK))
         self.assertEqual(installed.read_text(encoding="utf-8"), "#!/bin/sh\necho matching util\n")
 
+    def test_install_rewrites_provenance_with_the_installed_hashes(self):
+        """`SOURCE-PROVENANCE.txt` tem de refletir o que FICOU, não o tarball.
+
+        Medido em produção: o arquivo dizia `release=v2.1.2` enquanto a árvore
+        instalada era a nightly 2026-12-12. Aqui a fonte é o par instalado.
+        """
+        self._com_motor()
+        (self.reims / ".release").write_text("nightly-2026-12-12.d06718d\n", encoding="utf-8")
+        with patch.object(reims_build, "qemu_data_dir", lambda: self.data), patch.dict(
+            os.environ, {"HOME": str(self.home)}
+        ):
+            self.assertTrue(reims_build.install_prebuilt(self.reims))
+
+        prov = reims_build.prebuilt_provenance(self.reims)
+        self.assertEqual(prov["release"], "nightly-2026-12-12.d06718d")
+        self.assertEqual(prov["commit"], "d06718d")
+        self.assertIn("reims_ctl_sha256", prov)
+        self.assertIn("reims_util_sha256", prov)
+        self.assertIn("qemu_sha256", prov)
+
     def test_switching_release_updates_the_matching_reims_ctl_too(self):
         """Rollback deve trocar o controlador junto com a versão do QEMU."""
         ctl = self._com_motor()
@@ -1507,6 +1527,28 @@ class UpdateFromReleaseTests(unittest.TestCase):
         self.assertIn("velho", self.qemu.read_text(encoding="utf-8"))
         self.assertEqual(reims_release.current_release(self.reims), "v1.0.0")
 
+    def test_release_with_a_motor_but_no_util_is_rejected_and_tree_intact(self):
+        """O bug de produção: tarball troca o ctl e não traz o reims-util.
+
+        A recusa tem de acontecer em `_verify_tree`, ANTES do merge em
+        `/opt/reims-vgpu`: caso contrário o motor novo entra na árvore e o util
+        antigo sobrevive, quebrando a EFI na partida seguinte.
+        """
+        tree = _make_release_tree(self.root / "half-pair")
+        (tree / "bin").mkdir(parents=True, exist_ok=True)
+        (tree / "bin" / "reims-ctl").write_text("motor novo", encoding="utf-8")
+        bad = _pack(tree, self.root / "half-pair.tar.gz")
+
+        with patch.object(reims_release, "_download", self._fake_download(bad)):
+            result = reims_release.update_from_release(
+                tag="v9.9.9", reims_dir=self.reims, log=lambda _m: None
+            )
+        self.assertFalse(result.ok)
+        self.assertIn("bin/reims-util", result.message)
+        self.assertEqual(reims_release.current_release(self.reims), "v1.0.0")
+        self.assertIn("velho", self.qemu.read_text(encoding="utf-8"))
+        self.assertFalse((self.reims / "bin" / "reims-ctl").exists())
+
     def test_same_tag_without_force_is_a_noop(self):
         with self._patch("v1.0.0"):
             result = reims_release.update_from_release(reims_dir=self.reims, log=lambda _m: None)
@@ -1799,26 +1841,36 @@ class ReleaseScriptContractTests(unittest.TestCase):
                 # E o binário precisa ser REALMENTE o do cache, não um placeholder.
                 conteudo = tar.extractfile(nomes[presentes[0]]).read()
 
-                # O PAR COMPLETO tem de estar no pacote, não só o ctl. A
-                # release v1.6.0 foi publicada com `bin/reims-ctl` e mais nada:
-                # sem `bin/reims-util`, sem `.release` e sem
-                # `SOURCE-PROVENANCE.txt`. Só a presença de todos os quatro
-                # itens detecta essa regressão; um teste que só olhasse o ctl
-                # aceitaria de novo o pacote furado.
-                for obrigatorio in (
-                    "bin/reims-ctl",
-                    "bin/reims-util",
-                    ".release",
-                    "SOURCE-PROVENANCE.txt",
-                ):
-                    self.assertIn(
-                        obrigatorio, nomes,
-                        f"o pacote não traz {obrigatorio}; é exatamente o furo "
-                        "da release v1.6.0 (par ctl/util + proveniência "
-                        "incompletos):\n" + "\n".join(sorted(nomes)),
-                    )
-            self.assertIn(b"apple-gfx-pci", conteudo, "empacotou um binário que não é o do QEMU")
-            self.assertIn(b"ReimsVgpu.rom", conteudo)
+                # O contrato não é "tem o ctl e mais alguma coisa": é
+                # exatamente o que o próprio release.sh confere no tarball
+                # antes de publicar (bloco `for esperado in ...`). Se o
+                # produtor parar de copiar um destes, a release sai e só
+                # quebra na mão do usuário.
+                self.assertIn("bin/reims-ctl", nomes, "\n".join(sorted(nomes)))
+                self.assertIn(
+                    "vendor/qemu/build/bin/qemu-system-x86_64", nomes,
+                    "o QEMU que o appliance valida não está no pacote: "
+                    + "\n".join(n for n in sorted(nomes) if "qemu" in n),
+                )
+                self.assertTrue(
+                    any(n.startswith("vendor/qemu/build/share/qemu/") for n in nomes),
+                    "pc-bios ausente do pacote: "
+                    + "\n".join(n for n in sorted(nomes) if "qemu" in n),
+                )
+                self.assertIn(
+                    "firmware/prebuilt/ReimsGraphics.rom", nomes,
+                    "a ROM graphics não está no caminho que "
+                    "`prebuilt_graphics_rom` procura:\n" + "\n".join(sorted(nomes)),
+                )
+                # E o binário precisa ser REALMENTE o do QEMU graphics.
+                self.assertIn(
+                    b"reims-graphics-pci", conteudo,
+                    "empacotou um binário que não é o do QEMU graphics",
+                )
+                # Controles negativos: a geração legada não pode voltar nem
+                # por engano de empacotamento.
+                self.assertNotIn("vendor/qemu/build/share/qemu/ReimsVgpu.rom", nomes)
+                self.assertNotIn("bin/reims-util", nomes)
 
     def test_generates_next_version_from_tags(self):
         text = self.SCRIPT.read_text(encoding="utf-8")
@@ -2657,17 +2709,11 @@ class ReleaseAssetContractTests(unittest.TestCase):
             f'DIST_TMP="{dist}"\n'
             f'QEMU_BIN="{qemu}"\n'
             f'CTL_BIN="{motor}"\n'
-            f'UTIL_BIN="{motor}"\n'
             f'NEXT_TAG="v-test"\n'
-            f'GRAPHICS_ROM_BIN="{rom}"\n'
-            f'ROM_BIN="{rom}"\n'
+            f'GRAPHICS_ROM_BIN="{rom_source}"\n'
             f"{bloco}\n",
             encoding="utf-8",
         )
-        # O bloco extrai a proveniência do checkout real do vhackintosh;
-        # como o teste roda o release.sh a partir de /tmp, a cópia de cwd
-        # quebraria. Crio o arquivo com o nome que release.sh procura no cwd.
-        (tmp / "SOURCE-PROVENANCE.txt").write_text("commit=test\n", encoding="utf-8")
         r = subprocess.run(
             ["bash", str(script)], capture_output=True, text=True,
             cwd=str(tmp), timeout=120,
