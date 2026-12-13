@@ -44,7 +44,13 @@ DEFAULT_REIMS_DIR = Path("/opt/reims-vgpu")
 # import falhar (uso isolado do módulo), cai no caminho novo.
 try:
     from core.reims_build import PREBUILT_QEMU_RELS as _QEMU_RELS
-    from core.reims_build import legacy_gop_rom, prebuilt_graphics_rom, prebuilt_rom
+    from core.reims_build import (
+        legacy_gop_rom,
+        prebuilt_graphics_rom,
+        prebuilt_reims_ctl,
+        prebuilt_reims_util,
+        prebuilt_rom,
+    )
 
     PREBUILT_QEMU_REL = _QEMU_RELS[0]
 except Exception:  # pragma: no cover - só quando importado fora do pacote
@@ -58,6 +64,12 @@ except Exception:  # pragma: no cover - só quando importado fora do pacote
         return None
 
     def prebuilt_graphics_rom(reims_dir: Path) -> None:  # type: ignore[misc]
+        return None
+
+    def prebuilt_reims_ctl(reims_dir: Path) -> None:  # type: ignore[misc]
+        return None
+
+    def prebuilt_reims_util(reims_dir: Path) -> None:  # type: ignore[misc]
         return None
 MARKER_REL = Path(".release")
 
@@ -360,6 +372,38 @@ def _verify_tree(reims_dir: Path) -> None:
         raise ReleaseError(
             f"a release não trouxe {PREBUILT_QEMU_REL} (nem o layout antigo); nada foi trocado"
         )
+    # O motor e o auxiliar viajam juntos. Aceitar uma release que troca um sem o
+    # outro foi exatamente o defeito em produção: o `reims-ctl` novo passou a
+    # exigir `--prev-lang` e o `bin/reims-util` antigo da árvore sobreviveu à
+    # atualização, quebrando a EFI na partida da VM. Recusar AQUI — antes de
+    # `_merge_release_tree` mexer em `/opt/reims-vgpu` — deixa a árvore intacta.
+    ctl_bundle = prebuilt_reims_ctl(reims_dir)
+    util_bundle = prebuilt_reims_util(reims_dir)
+    if ctl_bundle is not None and util_bundle is None:
+        raise ReleaseError(
+            "a release trouxe bin/reims-ctl mas não trouxe bin/reims-util; o par "
+            "incompatível deixaria o motor novo com o auxiliar antigo. Nada foi trocado"
+        )
+    if ctl_bundle is None and util_bundle is not None:
+        raise ReleaseError(
+            "a release trouxe bin/reims-util mas não trouxe bin/reims-ctl; o par "
+            "incompatível deixaria o auxiliar sem o motor. Nada foi trocado"
+        )
+    if util_bundle is not None:
+        try:
+            from core.reims_util import motor_requires_prev_lang, supports_motor_contract
+
+            if (
+                ctl_bundle is not None
+                and motor_requires_prev_lang(ctl_bundle) is True
+                and supports_motor_contract(util_bundle) is False
+            ):
+                raise ReleaseError(
+                    "o reims-util da release não aceita --prev-lang, a interface que o "
+                    "motor atual usa para regerar a EFI; nada foi trocado"
+                )
+        except ImportError:  # pragma: no cover - módulo isolado
+            pass
     # Sem a ROM o QEMU sobe sem a GPU virtual e o sintoma é tela preta, longe da
     # causa. Avisar agora vale mais do que descobrir na primeira VM.
     #
