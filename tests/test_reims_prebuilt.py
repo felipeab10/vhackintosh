@@ -834,7 +834,16 @@ class PrebuiltMotorInstallTests(unittest.TestCase):
         with patch.dict(os.environ, {"HOME": str(self.home)}), patch(
             "shutil.which", return_value=None
         ):
-            self.assertEqual(reims_ctl.reims_ctl_bin(), str(destino))
+            # Isolar a resolução: desligar REIMS_SEARCH_PATHS para evitar que
+            # /opt/reims-vgpu instalado neste host vença o HOME isolado do teste.
+            import core.reims_build as rb
+            old_paths = rb.REIMS_SEARCH_PATHS
+            rb.REIMS_SEARCH_PATHS = ()
+            rb.clear_resolved_runtime_pair_cache()
+            try:
+                self.assertEqual(reims_ctl.reims_ctl_bin(), str(destino))
+            finally:
+                rb.REIMS_SEARCH_PATHS = old_paths
 
     def test_bundle_without_a_reims_util_is_rejected_before_any_efi_generation(self):
         """Um runtime sem o par ctl/util não pode gerar EFI silenciosamente.
@@ -1268,7 +1277,9 @@ class EvaluateResolvesTheInstalledPrefixTests(unittest.TestCase):
         só nas árvores compiladas no host. Enquanto `evaluate` olhava o plano,
         `binary_path` voltava `None` no modo pré-compilado.
         """
-        with patch.object(reims_build, "qemu_data_dir", lambda: self.data):
+        with patch.object(reims_build, "qemu_data_dir", lambda: self.data), patch.object(
+            reims_build, "REIMS_SEARCH_PATHS", (str(self.reims),)
+        ):
             state = reims_build.evaluate(self.reims)
         self.assertIsNotNone(state.binary_path, "o binário pré-compilado não foi resolvido")
         self.assertEqual(
@@ -1292,7 +1303,9 @@ class EvaluateResolvesTheInstalledPrefixTests(unittest.TestCase):
         import shutil as _shutil
 
         _shutil.rmtree(self.reims / "vendor")
-        with patch.object(reims_build, "qemu_data_dir", lambda: self.data):
+        with patch.object(reims_build, "qemu_data_dir", lambda: self.data), patch.object(
+            reims_build, "REIMS_SEARCH_PATHS", (str(self.reims),)
+        ):
             state = reims_build.evaluate(self.reims)
         self.assertIsNone(state.binary_path)
 
@@ -1803,7 +1816,7 @@ class ReleaseScriptContractTests(unittest.TestCase):
     estes testes pulam quando ele não está disponível (ex.: CI sem o fork).
     """
 
-    SCRIPT = Path("/home/felipeab10/reims-vgpu/scripts/release.sh")
+    SCRIPT = Path(os.environ.get("REIMS_RELEASE_SCRIPT", "/home/felipeab10/reims-vgpu/scripts/release.sh"))
 
     def setUp(self) -> None:
         if not self.SCRIPT.is_file():
@@ -1848,9 +1861,12 @@ class ReleaseScriptContractTests(unittest.TestCase):
             # verificação do appliance recusaria a árvore por outro motivo.
             qemu.write_bytes(
                 b"#!/bin/sh\n# QEMU emulator version 11.1.50\n"
-                b"\x00apple-gfx-pci\x00ReimsVgpu.rom\x00\necho novo\n"
+                b"\x00reims-graphics-pci\x00ReimsGraphics.rom\x00\necho novo\n"
             )
             qemu.chmod(0o755)
+            helper = qemu.with_name("reims-vgpu-compile")
+            helper.write_bytes(b"stage helper")
+            helper.chmod(0o755)
             (build / "share" / "qemu").mkdir(parents=True)
             (build / "share" / "qemu" / "ReimsVgpu.rom").write_bytes(b"rom-do-vgpu")
             (repo / "vendor" / "qemu" / "pc-bios").mkdir(parents=True)
@@ -1955,7 +1971,10 @@ class ReleaseScriptContractTests(unittest.TestCase):
                 # Controles negativos: a geração legada não pode voltar nem
                 # por engano de empacotamento.
                 self.assertNotIn("vendor/qemu/build/share/qemu/ReimsVgpu.rom", nomes)
-                self.assertNotIn("bin/reims-util", nomes)
+                self.assertIn("bin/reims-util", nomes)
+                self.assertIn("vendor/qemu/build/bin/reims-vgpu-compile", nomes)
+                for legado in (b"apple-gfx-pci", b"reims-vgpu-pci"):
+                    self.assertNotIn(legado, conteudo)
 
     def test_generates_next_version_from_tags(self):
         text = self.SCRIPT.read_text(encoding="utf-8")
@@ -2365,8 +2384,11 @@ class ReleaseScriptContractTests(unittest.TestCase):
             build = repo / "vendor" / "qemu" / "build"
             (build / "bin").mkdir(parents=True)
             qemu = build / "bin" / "qemu-system-x86_64"
-            qemu.write_text("#!/bin/sh\necho qemu\n", encoding="utf-8")
+            qemu.write_text("#!/bin/sh\necho reims-graphics-pci\n", encoding="utf-8")
             qemu.chmod(0o755)
+            helper = qemu.with_name("reims-vgpu-compile")
+            helper.write_bytes(b"stage helper")
+            helper.chmod(0o755)
             (build / "share" / "qemu").mkdir(parents=True)
             (build / "share" / "qemu" / "ReimsVgpu.rom").write_bytes(b"rom")
             (repo / "vendor" / "qemu" / "pc-bios").mkdir(parents=True)
@@ -2467,8 +2489,11 @@ class ReleaseScriptContractTests(unittest.TestCase):
             build = repo / "vendor" / "qemu" / "build"
             (build / "bin").mkdir(parents=True)
             qemu = build / "bin" / "qemu-system-x86_64"
-            qemu.write_text("#!/bin/sh\necho qemu\n", encoding="utf-8")
+            qemu.write_text("#!/bin/sh\necho reims-graphics-pci\n", encoding="utf-8")
             qemu.chmod(0o755)
+            helper = qemu.with_name("reims-vgpu-compile")
+            helper.write_bytes(b"stage helper")
+            helper.chmod(0o755)
             (build / "share" / "qemu").mkdir(parents=True)
             (build / "share" / "qemu" / "ReimsVgpu.rom").write_bytes(b"rom")
             (repo / "vendor" / "qemu" / "pc-bios").mkdir(parents=True)
@@ -2655,7 +2680,7 @@ class ReleaseAssetContractTests(unittest.TestCase):
     é verificado estaticamente, sem rede.
     """
 
-    FORK_SCRIPT = Path("/home/felipeab10/reims-vgpu/scripts/release.sh")
+    FORK_SCRIPT = ReleaseScriptContractTests.SCRIPT
     WORKFLOW = (
         Path(__file__).resolve().parents[1] / ".." / "reims-vgpu"
         / ".github" / "workflows" / "release.yml"
@@ -2668,7 +2693,10 @@ class ReleaseAssetContractTests(unittest.TestCase):
     # asset incompleto (foi verificado por mutação).
     CAMINHOS_OBRIGATORIOS = (
         ("vendor/qemu/build/bin/qemu-system-x86_64", 'cp -a "${QEMU_BIN}" "${DIST_TMP}/vendor/qemu/build/bin/qemu-system-x86_64"'),
-        ("vendor/qemu/build/share/qemu/ReimsVgpu.rom", 'cp -a "${ROM_BIN}" "${DIST_TMP}/vendor/qemu/build/share/qemu/ReimsVgpu.rom"'),
+        ("vendor/qemu/build/bin/reims-vgpu-compile", 'cp -a "${HELPER_BIN}" "${DIST_TMP}/vendor/qemu/build/bin/${HELPER_NAME}"'),
+        ("bin/reims-ctl", 'cp -a "${CTL_BIN}" "${DIST_TMP}/bin/reims-ctl"'),
+        ("bin/reims-util", 'cp -a "${UTIL_BIN}" "${DIST_TMP}/bin/reims-util"'),
+        ("firmware/prebuilt/ReimsGraphics.rom", 'cp -a "${GRAPHICS_ROM_BIN}" "${DIST_TMP}/firmware/prebuilt/ReimsGraphics.rom"'),
         ("vendor/qemu/pc-bios", 'cp -a vendor/qemu/pc-bios/. "${DIST_TMP}/vendor/qemu/build/share/qemu/"'),
         ("vm/ovmf", 'cp -a vm/ovmf/. "${DIST_TMP}/vm/ovmf/"'),
         ("vm/boot-x86.sh", 'cp -a vm/boot-x86.sh "${DIST_TMP}/vm/"'),
@@ -2748,7 +2776,7 @@ class ReleaseAssetContractTests(unittest.TestCase):
 
     # Dois recortes do release.sh, com o fim marcado por um comentário REAL do
     # arquivo (não por regex preguiçoso: um `.*?` casaria no primeiro `#`).
-    _BLOCO_MOTOR_FIM = "# A ROM do vGPU, com o nome que o binário pede"
+    _BLOCO_MOTOR_FIM = "# A ROM do device graphics, no caminho que `core.reims_build.prebuilt_graphics_rom`"
     _BLOCO_EMBALAGEM_FIM = "\n# OVMF: do repositório, se houver; senão do sistema."
 
     def _roda_o_empacotamento(self, tmp: Path) -> Path:
@@ -2780,8 +2808,13 @@ class ReleaseAssetContractTests(unittest.TestCase):
         # Com a origem 0755, o `cp -a` preserva o bit e o teste passaria mesmo
         # sem o `chmod 0755` do release.sh (medido: essa mutação escapava).
         motor.chmod(0o644)
-        rom = tmp / "ReimsVgpu.rom"
-        rom.write_bytes(b"\x55\xaa rom falsa")
+        rom_source = tmp / "ReimsGraphics.rom"
+        rom_source.write_bytes(b"\x55\xaa rom falsa")
+
+        helper = tmp / "helper"
+        helper.write_bytes(b"stage helper")
+        util = tmp / "util"
+        util.write_bytes(b"auxiliar")
 
         dist = tmp / "dist"
         script = tmp / "empacota.sh"
@@ -2794,6 +2827,9 @@ class ReleaseAssetContractTests(unittest.TestCase):
             f'DIST_TMP="{dist}"\n'
             f'QEMU_BIN="{qemu}"\n'
             f'CTL_BIN="{motor}"\n'
+            f'UTIL_BIN="{util}"\n'
+            f'HELPER_BIN="{helper}"\n'
+            'HELPER_NAME="reims-vgpu-compile"\n'
             f'NEXT_TAG="v-test"\n'
             f'GRAPHICS_ROM_BIN="{rom_source}"\n'
             f"{bloco}\n",
@@ -2839,7 +2875,7 @@ class ReleaseAssetContractTests(unittest.TestCase):
                 (dist / "vendor/qemu/build/bin/qemu-system-x86_64").is_file()
             )
             self.assertTrue(
-                (dist / "vendor/qemu/build/share/qemu/ReimsVgpu.rom").is_file()
+                (dist / "firmware/prebuilt/ReimsGraphics.rom").is_file()
             )
             # E o layout é o mesmo que `prebuilt_reims_ctl` aceita.
             self.assertEqual(reims_build.prebuilt_reims_ctl(dist), destino)
@@ -2893,7 +2929,7 @@ class ReleaseAssetContractTests(unittest.TestCase):
         # é ISSO que tem de acontecer. Um `die` inventado aqui mediria o teste,
         # não o script. As demais variáveis vêm de antes dele no script.
         trecho = (
-            'QEMU_BIN=""\nROM_BIN=""\nBUILD_PLATFORM="linux-x86_64"\n'
+            'QEMU_BIN=""\nGRAPHICS_ROM_BIN=""\nHELPER_NAME="reims-vgpu-compile"\nBUILD_PLATFORM="linux-x86_64"\n'
             'NEXT_TAG="v0.0.1"\n' + trecho
         )
         trabalho = Path(tempfile.mkdtemp(prefix="release-preflight-"))
@@ -3341,6 +3377,8 @@ class ReimsCtlResolutionOrderTests(unittest.TestCase):
             velho.chmod(0o755)
         script = (
             "import sys; sys.path.insert(0, " + repr(str(self.RAIZ)) + ");"
+            "import core.reims_build as rb;"
+            "rb.REIMS_SEARCH_PATHS = (); rb.clear_resolved_runtime_pair_cache();"
             "from core.reims_ctl import reims_ctl_bin;"
             "print(reims_ctl_bin() or '')"
         )
@@ -3392,6 +3430,8 @@ class ReimsCtlResolutionOrderTests(unittest.TestCase):
         vazio.mkdir(exist_ok=True)
         script = (
             "import sys; sys.path.insert(0, " + repr(str(self.RAIZ)) + ");"
+            "import core.reims_build as rb;"
+            "rb.REIMS_SEARCH_PATHS = (); rb.clear_resolved_runtime_pair_cache();"
             "from pathlib import Path;"
             "real = Path.is_file;"
             "Path.is_file = lambda self, *a, **k: "
