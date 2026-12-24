@@ -77,6 +77,17 @@ PREBUILT_REIMS_UTIL_RELS = (
     Path("bin/reims-util"),
     Path("reims-util"),
 )
+# O **helper** de compilação do runtime: `reims-vgpu-compile`. O backend Vulkan
+# do QEMU o executa a partir da MESMA pasta do binário que roda
+# (`reims-vgpu-vulkan/src/rt_platform/stage.rs`: "where no helper runs, no
+# fill starts"). Sem ele ao lado do QEMU em uso, a VM sobe e desenha o
+# desktop por software, sem erro visível — o sintoma real de uma release nova
+# instalada sem o helper. A release publica o binário em
+# `vendor/qemu/build/bin/`; é o instalador que o traz para o prefixo.
+PREBUILT_COMPILE_HELPER_RELS = (
+    Path("vendor/qemu/build/bin/reims-vgpu-compile"),
+    Path("bin/reims-vgpu-compile"),
+)
 # O motor que o PACOTE do Control instala, ao lado do `resources/reims-util/`.
 # É o mesmo binário que a release do fork publica em `bin/reims-ctl`, empacotado
 # para o host que não traz a árvore `/opt/reims-vgpu` (o pacote deb/rpm/arch).
@@ -220,6 +231,19 @@ def prebuilt_reims_ctl(reims_dir: Path) -> Optional[Path]:
 def prebuilt_reims_util(reims_dir: Path) -> Optional[Path]:
     """The matching reims-util, used to regenerate OpenCore without a local build."""
     for rel in PREBUILT_REIMS_UTIL_RELS:
+        candidate = reims_dir / rel
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def prebuilt_compile_helper(reims_dir: Path) -> Optional[Path]:
+    """O helper `reims-vgpu-compile` da release, se a geração publicar o binário.
+
+    Gerações antigas não trazem o helper; ausente, a instalação segue válida
+    (o runtime antigo continua funcionando como estava) e nada é inventado.
+    """
+    for rel in PREBUILT_COMPILE_HELPER_RELS:
         candidate = reims_dir / rel
         if candidate.is_file():
             return candidate
@@ -722,8 +746,18 @@ def install_prebuilt(
         util_dest.is_file() and os.access(util_dest, os.X_OK)
         and filecmp.cmp(util_src, util_dest, shallow=False)
     )
+    # O helper tem de chegar AO LADO do QEMU publicado, com a geração da
+    # release. Um prefixo instalado sem ele — como o instalador antigo deixava
+    # — não é "pronto": a reexecução repubblica o diretório versionado e cura
+    # o runtime que sobe sem aceleração.
+    helper_src = prebuilt_compile_helper(reims_dir)
+    helper_dest = target_dir / "bin" / "reims-vgpu-compile"
+    helper_ok = helper_src is None or (
+        helper_dest.is_file() and os.access(helper_dest, os.X_OK)
+        and filecmp.cmp(helper_src, helper_dest, shallow=False)
+    )
     if (prebuilt_current_release() == safe and qemu.is_file()
-            and os.access(qemu, os.X_OK) and ctl_ok and util_ok):
+            and os.access(qemu, os.X_OK) and ctl_ok and util_ok and helper_ok):
         clear_resolved_runtime_pair_cache()
         # Idempotente, mas a procedência pode ter vindo velha do tarball; reescrever
         # aqui conserta o caso "runtime já instalado, SOURCE-PROVENANCE mentindo".
@@ -794,7 +828,8 @@ def _write_installed_provenance(
     `/opt/reims-vgpu/SOURCE-PROVENANCE.txt` dizia `release=v2.1.2` com
     `commit=333b80c2…` enquanto a release instalada era a nightly 2026-12-12. A
     fonte de verdade aqui é o próprio par instalado: release, commit (sufixo do
-    marcador `.release`, ex.: `d06718d`) e sha256 dos três binários.
+    marcador `.release`, ex.: `d06718d`) e sha256 dos binários (ctl, util, QEMU
+    e, quando instalado, o helper).
     """
     if not reims_dir.is_dir():
         return
@@ -805,6 +840,11 @@ def _write_installed_provenance(
     for key, path in (("reims_ctl", ctl), ("reims_util", util), ("qemu", qemu)):
         if path is not None and path.is_file():
             lines.append(f"{key}_sha256={_sha256_file(path)}")
+    # O helper vive na MESMA pasta do QEMU instalado; registrar o hash dele
+    # deixa auditável a identidade byte-a-byte do binário que acelera a VM.
+    helper = qemu.parent / "reims-vgpu-compile"
+    if helper.is_file():
+        lines.append(f"compile_helper_sha256={_sha256_file(helper)}")
     destination = reims_dir / PREBUILT_PROVENANCE_REL
     fd, temporary_name = tempfile.mkstemp(prefix=".SOURCE-PROVENANCE.", dir=destination.parent)
     temporary = Path(temporary_name)
@@ -867,12 +907,20 @@ def _install_prebuilt_atomic(reims_dir: Path) -> bool:
         and os.access(util_dest, os.X_OK)
         and filecmp.cmp(util_src, util_dest, shallow=False)
     )
+    helper_src = prebuilt_compile_helper(reims_dir)
+    helper_dest = dest.parent / "reims-vgpu-compile"
+    helper_ok = helper_src is None or (
+        helper_dest.is_file()
+        and os.access(helper_dest, os.X_OK)
+        and filecmp.cmp(helper_src, helper_dest, shallow=False)
+    )
     if (
         atual == safe
         and dest.is_file()
         and os.access(dest, os.X_OK)
         and ctl_ok
         and util_ok
+        and helper_ok
     ):
         try:
             _write_installed_provenance(reims_dir, release, ctl_dest, util_dest, dest)
@@ -896,6 +944,17 @@ def _install_prebuilt_atomic(reims_dir: Path) -> bool:
         (staging / "bin").mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, staged_dest)
         staged_dest.chmod(0o755)
+
+        # O helper reims-vgpu-compile publica-se na MESMA pasta do QEMU: é de
+        # lá que o backend Vulkan o executa. Copia condicional — release
+        # antiga, sem o binário, segue instalando só o QEMU, como antes. O
+        # `chmod` não é ornamento: vindo da ISO o arquivo pode chegar 0644
+        # (o `mkarchiso` só preserva o modo do que está no `profiledef.sh`),
+        # e `copy2` respeitaria a origem sem permissão de execução.
+        if helper_src is not None:
+            helper_staged = staging / "bin" / "reims-vgpu-compile"
+            shutil.copy2(helper_src, helper_staged)
+            helper_staged.chmod(0o755)
 
         # O vGPU procura a ROM pelo `romfile ReimsVgpu.rom`, relativo ao
         # prefixo do QEMU: ela tem de ficar em share/qemu/, ao lado do binário.
