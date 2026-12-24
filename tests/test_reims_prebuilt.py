@@ -1017,6 +1017,91 @@ class PrebuiltMotorInstallTests(unittest.TestCase):
         self.assertNotIn("não trouxe o motor", buf.getvalue())
 
 
+class PrebuiltCompileHelperInstallTests(unittest.TestCase):
+    """A release tem de levar o helper `reims-vgpu-compile` até o prefixo do QEMU.
+
+    O backend Vulkan do QEMU executa o helper a partir da MESMA pasta do
+    binário que está rodando ("where no helper runs, no fill starts"). Sem ele
+    ao lado do `qemu-system-x86_64` instalado, a VM sobe e desenha o desktop
+    por software, sem nenhum erro visível — o defeito medido em produção: a
+    release nova instalava QEMU, motor e util, mas o helper ficava parado na
+    árvore da release, e o runtime sobia sem aceleração.
+    """
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.reims = self.root / "opt" / "reims-vgpu"
+        _make_release_tree(self.reims)
+        (self.reims / ".release").write_text("v2.4.0\n", encoding="utf-8")
+        self.data = self.root / "data"
+        self.home = self.root / "home"
+        self.home.mkdir()
+        # O helper no layout da release real (`vendor/qemu/build/bin/`), com o
+        # modo que os arquivos chegam da ISO (0644): quem dá o bit de execução
+        # é o instalador, não a origem.
+        self.helper_src = (self.reims / "vendor" / "qemu" / "build" / "bin" / "reims-vgpu-compile")
+        self.helper_src.write_text("#!/bin/sh\necho helper\n", encoding="utf-8")
+        self.helper_src.chmod(0o644)
+
+    def _prefixo(self) -> Path:
+        return self.data / "qemu" / "v2.4.0"
+
+    def _instala(self) -> None:
+        with patch.object(reims_build, "qemu_data_dir", lambda: self.data), patch.dict(
+            os.environ, {"HOME": str(self.home)}
+        ):
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertTrue(reims_build.install_prebuilt(self.reims))
+
+    def test_install_copies_compile_helper_next_to_qemu(self):
+        self._instala()
+        helper = self._prefixo() / "bin" / "reims-vgpu-compile"
+        self.assertTrue(helper.is_file(), "o helper não foi instalado ao lado do QEMU")
+        self.assertTrue(os.access(helper, os.X_OK), "o helper ficou sem bit de execução")
+        self.assertEqual(helper.read_bytes(), self.helper_src.read_bytes())
+
+    def test_release_without_a_helper_still_installs(self):
+        """Release antiga, sem o binário: instala o QEMU como antes, sem inventar helper."""
+        self.helper_src.unlink()
+        self._instala()
+        self.assertTrue((self._prefixo() / "bin" / "qemu-system-x86_64").is_file())
+        self.assertFalse((self._prefixo() / "bin" / "reims-vgpu-compile").exists())
+
+    def test_prefix_missing_the_helper_is_repaired_on_reinstall(self):
+        """O caso medido: prefixo instalado por instalador antigo, sem o helper.
+
+        A reexecução tem de tratar esse prefixo como NÃO pronto e republicar o
+        diretório versionado — é isso que cura o runtime que sobe sem
+        aceleração. Sem a porta de idempotência do helper, a chamada
+        devolvia "já está instalado" e o defeito persistia para sempre.
+        """
+        self._instala()
+        helper = self._prefixo() / "bin" / "reims-vgpu-compile"
+        self.assertTrue(helper.is_file())
+        helper.unlink()
+        self._instala()
+        self.assertTrue(helper.is_file(), "a republicação não restaurou o helper")
+        self.assertTrue(os.access(helper, os.X_OK))
+
+    def test_installed_prefix_stays_ready_without_republishing(self):
+        """Contraprova do conserto: com o helper no lugar, a reexecução não republica."""
+        self._instala()
+        qemu = self._prefixo() / "bin" / "qemu-system-x86_64"
+        inode_antes = qemu.stat().st_ino
+        self._instala()
+        self.assertEqual(qemu.stat().st_ino, inode_antes, "a reexecução republicou o prefixo")
+
+    def test_resolver_prefers_the_qemu_build_location(self):
+        """O layout da release (`vendor/qemu/build/bin/`) ganha do achado na raiz."""
+        (self.reims / "bin").mkdir(exist_ok=True)
+        (self.reims / "bin" / "reims-vgpu-compile").write_text(
+            "#!/bin/sh\necho raiz\n", encoding="utf-8"
+        )
+        self.assertEqual(reims_build.prebuilt_compile_helper(self.reims), self.helper_src)
+
+
 class PrebuiltInstallIsIdempotentTests(unittest.TestCase):
     """Instalar de novo não pode recopiar a árvore.
 
